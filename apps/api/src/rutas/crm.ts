@@ -11,6 +11,8 @@ import {
   importacionesCrm,
 } from '../db/esquema/crm.js';
 import { rutasCrmOperativo } from './crm-operativo.js';
+import { sincronizarCreditosTorres } from '../servicios/sincronizar-creditos-torres.js';
+import { ventasOrigenTorres } from '../db/esquema/ventas-origen.js';
 
 function hoyColombia(): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
@@ -274,14 +276,44 @@ export const rutasCrm: FastifyPluginAsync = async (fastify) => {
   // CARTERA - Upload Excel
   // ============================================================================
 
-  /**
-   * POST /api/admin/crm/cartera/upload
-   *
-   * Procesa un archivo Excel de cartera. Detecta cambios automáticamente:
-   * - Inserta nuevos registros
-   * - Actualiza registros existentes solo si hubo cambios
-   * - Registra el historial de cambios en cartera_cambios
-   */
+  /** Lectura autenticada de CreditosTorresWin y sincronizacion local. */
+  fastify.post('/cartera/sincronizar-creditos-torres', async (request, reply) => {
+    if (!request.usuario || request.usuario.rol !== 'admin') {
+      return reply.code(403).send({ error: 'No autorizado' });
+    }
+    if (!process.env.CREDITOS_TORRES_API_URL || (!process.env.CREDITOS_TORRES_API_KEY &&
+      (!process.env.CREDITOS_TORRES_API_USUARIO || !process.env.CREDITOS_TORRES_API_CLAVE))) {
+      return reply.code(503).send({
+        error: 'INTEGRACION_NO_CONFIGURADA',
+        mensaje: 'La conexion con CreditosTorresWin aun no esta configurada en el servidor.',
+      });
+    }
+    try {
+      return await sincronizarCreditosTorres(request.usuario.id);
+    } catch (error) {
+      fastify.log.error({ err: error }, 'No se pudo sincronizar la cartera de CreditosTorresWin');
+      return reply.code(502).send({
+        error: 'SINCRONIZACION_NO_DISPONIBLE',
+        mensaje: 'No se pudo verificar la cartera completa en CreditosTorresWin. No se aplicaron cambios. Revisa la conexion e intentalo nuevamente.',
+      });
+    }
+  });
+
+  fastify.get('/ventas-origen', async (request, reply) => {
+    if (!request.usuario || request.usuario.rol !== 'admin') {
+      return reply.code(403).send({ error: 'No autorizado' });
+    }
+    const parametros = z.object({ pagina: z.coerce.number().int().positive().default(1) }).safeParse(request.query);
+    if (!parametros.success) return reply.code(400).send({ error: 'Pagina invalida' });
+    const limite = 50;
+    const ventas = await db.select().from(ventasOrigenTorres)
+      .orderBy(desc(ventasOrigenTorres.fecha), desc(ventasOrigenTorres.idOrigen))
+      .limit(limite).offset((parametros.data.pagina - 1) * limite);
+    const [{ total }] = await db.select({ total: sql<number>`count(*)` }).from(ventasOrigenTorres);
+    return { ventas, total, pagina: parametros.data.pagina, limite };
+  });
+
+  /** Importacion manual de cartera desde Excel, conservada como alternativa. */
   fastify.post('/cartera/upload', async (request, reply) => {
     if (!request.usuario || request.usuario.rol !== 'admin') {
       return reply.code(403).send({ error: 'No autorizado' });

@@ -33,6 +33,9 @@ export default function CrmCartera() {
   const [paginacion, setPaginacion] = useState<Paginacion | null>(null);
   const [cargando, setCargando] = useState(true);
   const [subiendoArchivo, setSubiendoArchivo] = useState(false);
+  const [sincronizando, setSincronizando] = useState(false);
+  const [resultadoSincronizacion, setResultadoSincronizacion] = useState<{ nuevos: number; actualizados: number; sinCambios: number; cancelados: number; total: number; fechaCorte: string; productosNuevos: number; productosActualizados: number; productosPorRevisar: number; ventasNuevas: number; ventasActualizadas: number } | null>(null);
+  const [errorSincronizacion, setErrorSincronizacion] = useState('');
   const [resultadoUpload, setResultadoUpload] = useState<any>(null);
   const [fechaCorte, setFechaCorte] = useState(() => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()));
   const [aceptarAjustes, setAceptarAjustes] = useState(false);
@@ -137,6 +140,23 @@ export default function CrmCartera() {
     } finally {
       setSubiendoArchivo(false);
       e.target.value = ''; // Reset input
+    }
+  }
+
+  async function sincronizarDesdeCreditosTorres() {
+    setSincronizando(true);
+    setErrorSincronizacion('');
+    setResultadoSincronizacion(null);
+    try {
+      const respuesta = await fetch('/api/admin/crm/cartera/sincronizar-creditos-torres', { method: 'POST' });
+      const datos = await respuesta.json();
+      if (!respuesta.ok) throw new Error(datos.mensaje ?? 'No se pudo sincronizar la cartera.');
+      setResultadoSincronizacion(datos);
+      await Promise.all([cargarCartera(), cargarVendedores(), cargarMunicipios()]);
+    } catch (error) {
+      setErrorSincronizacion(error instanceof Error ? error.message : 'No se pudo sincronizar la cartera.');
+    } finally {
+      setSincronizando(false);
     }
   }
 
@@ -250,6 +270,21 @@ export default function CrmCartera() {
         >
           Gestión de Cobros
         </Link>
+      </div>
+
+      <div className="bg-white rounded-lg shadow p-6 mb-6 mx-6">
+        <h2 className="text-xl font-semibold mb-2">Sincronizar con CreditosTorresWin</h2>
+        <p className="mb-4 text-sm text-gray-600">Actualiza clientes, créditos, saldos y abonos desde el sistema de origen. Las gestiones y promesas registradas aquí se conservan.</p>
+        <button type="button" onClick={sincronizarDesdeCreditosTorres} disabled={sincronizando}
+          className="rounded bg-teal-700 px-4 py-2 text-white hover:bg-teal-800 disabled:opacity-50">
+          {sincronizando ? 'Sincronizando...' : 'Sincronizar ahora'}
+        </button>
+        {errorSincronizacion && <p role="alert" className="mt-3 text-sm text-red-700">{errorSincronizacion}</p>}
+        {resultadoSincronizacion && <p role="status" className="mt-3 text-sm text-teal-800">
+          {resultadoSincronizacion.total} créditos revisados: {resultadoSincronizacion.nuevos} nuevos, {resultadoSincronizacion.actualizados} actualizados, {resultadoSincronizacion.sinCambios} sin cambios y {resultadoSincronizacion.cancelados} marcados como cancelados. Corte: {resultadoSincronizacion.fechaCorte}.
+          <br />Productos: {resultadoSincronizacion.productosNuevos} nuevos, {resultadoSincronizacion.productosActualizados} actualizados y {resultadoSincronizacion.productosPorRevisar} por revisar. Ventas: {resultadoSincronizacion.ventasNuevas} nuevas y {resultadoSincronizacion.ventasActualizadas} actualizadas.
+        </p>}
+        <Link to="/crm/ventas-origen" className="mt-3 inline-block text-sm text-teal-700 underline">Ver ventas de CreditosTorresWin</Link>
       </div>
 
       {/* Upload Excel */}

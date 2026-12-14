@@ -13,6 +13,7 @@ export const carteraClientes = sqliteTable('cartera_clientes', {
 
   // Identificación del crédito
   numero: text('numero').notNull().unique(), // Número del crédito (ej: 16508)
+  sincronizadoTorres: integer('sincronizado_torres', { mode: 'boolean' }).notNull().default(false),
   vendedor: text('vendedor').notNull(),
 
   // Datos del cliente

@@ -134,6 +134,13 @@
       "when": 1788825600000,
       "tag": "0018_ventas_pedidos_atencion",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1797110400000,
+      "tag": "0019_integracion_torres",
+      "breakpoints": true
     }
   ]
 }

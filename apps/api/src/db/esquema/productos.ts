@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, index } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, index, uniqueIndex } from 'drizzle-orm/sqlite-core';
 import { randomUUID } from 'node:crypto';
 
 const idPorDefecto = () => randomUUID();
@@ -16,6 +16,8 @@ export const productos = sqliteTable(
   'productos',
   {
     id: text('id').primaryKey().$defaultFn(idPorDefecto),
+    /** ID estable del producto en CreditosTorresWin. No se muestra al publico. */
+    idOrigenTorres: integer('id_origen_torres'),
     nombre: text('nombre').notNull(),
     descripcion: text('descripcion'),
 
@@ -66,6 +68,7 @@ export const productos = sqliteTable(
     // El catalogo publico filtra por visible y ordena por orden.
     index('idx_productos_visible_orden').on(tabla.visible, tabla.orden),
     index('idx_productos_categoria').on(tabla.categoria),
+    uniqueIndex('uq_productos_id_origen_torres').on(tabla.idOrigenTorres),
   ],
 );
 

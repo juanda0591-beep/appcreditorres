@@ -24,6 +24,7 @@ import CrmDetalleCliente from './paginas/CrmDetalleCliente.js';
 import CrmGruposGestion from './paginas/CrmGruposGestion.js';
 import CrmGrupoDetalle from './paginas/CrmGrupoDetalle.js';
 import CrmAgente from './paginas/CrmAgente.js';
+import CrmVentasOrigen from './paginas/CrmVentasOrigen.js';
 
 export function App() {
   const sesion = useSesion();
@@ -138,6 +139,7 @@ function AppAutenticada({ usuario }: { usuario: UsuarioSesion }) {
               <Route path="/pedidos" element={<PaginaPedidos />} />
               <Route path="/conversaciones" element={<Conversaciones />} />
               <Route path="/crm/cartera" element={<CrmCartera />} />
+              <Route path="/crm/ventas-origen" element={<CrmVentasOrigen />} />
               <Route path="/crm/cartera/:id" element={<CrmDetalleCliente />} />
               <Route path="/crm/gestiones" element={<CrmGestionCobros />} />
               <Route path="/crm/agente" element={<CrmAgente />} />

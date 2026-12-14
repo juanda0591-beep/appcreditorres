@@ -6,6 +6,7 @@ export * from './nomina.js';
 export * from './prestamos.js';
 export * from './caja.js';
 export * from './productos.js';
+export * from './ventas-origen.js';
 export * from './configuracion.js';
 export * from './usuarios.js';
 export * from './whatsapp.js';

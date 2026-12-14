@@ -15,6 +15,8 @@ limpiarBaseDatos(rutaPrueba);
 
 const { db, cerrarBaseDatos } = await import('../db/cliente.js');
 const { carteraClientes, carteraCambios, gestionesCobro, contactosCrm, cambiosContactoCrm, promesasCrm, importacionesCrm } = await import('../db/esquema/crm.js');
+const { productos } = await import('../db/esquema/productos.js');
+const { ventasOrigenTorres } = await import('../db/esquema/ventas-origen.js');
 const { gruposGestion, clientesGrupo, clienteEtiquetas } = await import('../db/esquema/crm-etiquetas.js');
 const { usuarios } = await import('../db/esquema/usuarios.js');
 const { rutasCrm } = await import('./crm.js');
@@ -50,6 +52,8 @@ beforeEach(async () => {
   await db.delete(contactosCrm);
   await db.delete(cambiosContactoCrm);
   await db.delete(importacionesCrm);
+  await db.delete(ventasOrigenTorres);
+  await db.delete(productos);
   await db.delete(gestionesCobro);
   await db.delete(carteraCambios);
   await db.delete(clientesGrupo);
@@ -60,7 +64,7 @@ beforeEach(async () => {
   vi.setSystemTime(new Date('2026-09-06T02:00:00.000Z')); // 5 de septiembre, 9 p. m. en Colombia.
 });
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 afterAll(async () => { await app.close(); cerrarBaseDatos(); });
 
 async function subir(filas: Record<string, unknown>[], query = '') {
@@ -91,6 +95,148 @@ async function crearGestion(clienteId: string, fechaProximaAccion: string | null
     usuarioId, nombreUsuario: 'Gestor Prueba',
   }).returning())[0];
 }
+
+describe('sincronizacion con CreditosTorresWin', () => {
+  const venta = {
+    numero: 16508, idCxcmov: 901, fecha: '2026-01-01T00:00:00',
+    vendedor: 'Asesor', cliente: 'Cliente Prueba', cedula: '123456789',
+    telefono: '3001234567', municipio: 'Granada', articulo: 'Nevera',
+    periodoPago: 'MENSUAL', montoCuota: 100000, total: 500000,
+    totalAbonado: 200000, ultimoAbono: '2026-08-01T00:00:00', diasAtrasos: 45,
+  };
+  const productoOrigen = {
+    id: 77, nombreProducto: 'Nevera Polar', descripcion: 'Nevera compacta', existencia: 3,
+    precioVenta: 800000, precioCredito: 1000000, precioCrediContado: 900000,
+    activo: true, categoria: 'ELECTRODOMESTICOS',
+  };
+  const facturaOrigen = {
+    id: 501, numero: 'F-501', fecha: '2026-01-01T00:00:00', idCliente: 22,
+    cliente: 'Cliente Prueba', empleado: 'Asesor', coddoc: 'FD', cuotas: 12,
+    frecuenciaPago: 30, montoCuota: 100000, valorFactura: 1200000,
+    montoInicialPagado: 200000, balanceFactura: 500000,
+  };
+  function configurarApi(datos = venta, fuenteProductos: unknown[] = [], fuenteVentas: unknown[] = []) {
+    vi.stubEnv('CREDITOS_TORRES_API_URL', 'https://api.torres.test');
+    vi.stubEnv('CREDITOS_TORRES_API_KEY', 'clave-de-integracion-prueba');
+    const fetchMock = vi.fn(async (url: string) => ({
+      ok: true,
+      json: async () => url.endsWith('/api/auth/integracion')
+        ? { token: 'token-prueba' }
+        : url.includes('/api/estado-ventas')
+          ? { items: [datos], total: 1, nextCursor: null, hasMore: false }
+          : url.includes('/api/productos')
+            ? { items: fuenteProductos, total: fuenteProductos.length, nextCursor: null, hasMore: false }
+            : { items: fuenteVentas, total: fuenteVentas.length, nextCursor: null, hasMore: false },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  it('crea y actualiza el mismo credito sin borrar sus gestiones', async () => {
+    configurarApi();
+    const primera = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(primera.statusCode).toBe(200);
+    expect(primera.json()).toMatchObject({ nuevos: 1, total: 1 });
+    const [credito] = await db.select().from(carteraClientes);
+    expect(credito).toMatchObject({ numero: '16508', saldo: 500000, abono: 200000, diasMora: 45 });
+    await crearGestion(credito.id, '2026-09-01');
+
+    configurarApi({ ...venta, total: 400000, totalAbonado: 300000 });
+    const segunda = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(segunda.json()).toMatchObject({ actualizados: 1, nuevos: 0 });
+    expect((await db.select().from(carteraClientes))[0]).toMatchObject({ id: credito.id, saldo: 400000, abono: 300000 });
+    expect(await db.select().from(gestionesCobro)).toHaveLength(1);
+    expect((await db.select().from(carteraCambios)).some(c => c.campoModificado === 'saldo')).toBe(true);
+
+    const tercera = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(tercera.json()).toMatchObject({ sinCambios: 1, nuevos: 0, actualizados: 0 });
+  });
+
+  it('no modifica la cartera si la API entrega un conjunto incompleto', async () => {
+    const fetchMock = configurarApi();
+    fetchMock.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => url.endsWith('/api/auth/integracion')
+        ? { token: 'token-prueba' }
+        : url.includes('/api/estado-ventas')
+          ? { items: [venta], total: 2, nextCursor: null, hasMore: false }
+          : { items: [], total: 0, nextCursor: null, hasMore: false },
+    }));
+    const respuesta = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(respuesta.statusCode).toBe(502);
+    expect(await db.select().from(carteraClientes)).toHaveLength(0);
+  });
+
+  it('rechaza una respuesta vacia antes de cancelar creditos vinculados', async () => {
+    configurarApi();
+    expect((await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' })).statusCode).toBe(200);
+    const fetchMock = configurarApi();
+    fetchMock.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => url.endsWith('/api/auth/integracion')
+        ? { token: 'token-prueba' }
+        : { items: [], total: 0, nextCursor: null, hasMore: false },
+    }));
+    const respuesta = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(respuesta.statusCode).toBe(502);
+    expect((await db.select().from(carteraClientes))[0]).toMatchObject({ numero: '16508', estado: 'mora' });
+  });
+
+  it('marca como cancelado un credito ausente y conserva su seguimiento', async () => {
+    const anterior = await crearCliente();
+    await crearGestion(anterior.id, '2026-09-01');
+    configurarApi();
+    expect((await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' })).statusCode).toBe(200);
+    configurarApi({ ...venta, numero: 16509, idCxcmov: 902 });
+
+    const respuesta = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(respuesta.statusCode).toBe(200);
+    expect(respuesta.json().cancelados).toBe(1);
+    expect((await db.select().from(carteraClientes).where(eq(carteraClientes.id, anterior.id)))[0].estado).toBe('cancelado');
+    expect(await db.select().from(gestionesCobro)).toHaveLength(1);
+  });
+
+  it('no cancela un credito local que nunca se vinculo al sistema de origen', async () => {
+    const anterior = await crearCliente();
+    configurarApi({ ...venta, numero: 16509, idCxcmov: 902 });
+    const respuesta = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(respuesta.json().cancelados).toBe(0);
+    expect((await db.select().from(carteraClientes).where(eq(carteraClientes.id, anterior.id)))[0].estado).toBe('mora');
+  });
+
+  it('publica productos activos y guarda ventas comerciales separadas de nomina', async () => {
+    configurarApi(venta, [productoOrigen], [facturaOrigen]);
+    const primera = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(primera.json()).toMatchObject({ productosNuevos: 1, ventasNuevas: 1 });
+    const [producto] = await db.select().from(productos);
+    expect(producto).toMatchObject({ idOrigenTorres: 77, nombre: 'Nevera Polar', visible: true, precioContado: 800000 });
+    expect((await app.inject('/ventas-origen')).json()).toMatchObject({ total: 1 });
+    expect((await db.select().from(ventasOrigenTorres))[0]).toMatchObject({ idOrigen: 501, valorFactura: 1200000 });
+
+    configurarApi(venta, [{ ...productoOrigen, precioVenta: 850000 }], [{ ...facturaOrigen, balanceFactura: 400000 }]);
+    const segunda = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(segunda.json()).toMatchObject({ productosActualizados: 1, ventasActualizadas: 1 });
+    expect((await db.select().from(productos))[0]).toMatchObject({ id: producto.id, precioContado: 850000 });
+    expect((await db.select().from(ventasOrigenTorres))[0]).toMatchObject({ idOrigen: 501, balanceFactura: 400000 });
+  });
+
+  it('conserva fotos y presentacion del catalogo al vincular un producto existente', async () => {
+    const [local] = await db.insert(productos).values({ nombre: 'Nevera Polar', visible: false,
+      imagenUrl: '/imagenes/nevera.webp', miniaturaUrl: '/imagenes/nevera-mini.webp',
+      imagenes: JSON.stringify([{ imagenUrl: '/imagenes/nevera.webp', miniaturaUrl: '/imagenes/nevera-mini.webp' }]),
+      esNuevo: true, pagoSemanal: 50000, inicial: 200000,
+    }).returning();
+    configurarApi(venta, [productoOrigen]);
+
+    const respuesta = await app.inject({ method: 'POST', url: '/cartera/sincronizar-creditos-torres' });
+    expect(respuesta.statusCode).toBe(200);
+    expect(respuesta.json()).toMatchObject({ productosNuevos: 0, productosActualizados: 1 });
+    expect((await db.select().from(productos))[0]).toMatchObject({
+      id: local.id, idOrigenTorres: 77, visible: false, esNuevo: true,
+      imagenUrl: '/imagenes/nevera.webp', pagoSemanal: 50000, inicial: 200000,
+    });
+  });
+});
 
 describe('importacion de cartera', () => {
   it('vincula el alta al identificador interno y permite repetir el Excel sin cambios', async () => {

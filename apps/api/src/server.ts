@@ -3,10 +3,12 @@ import { config } from './config.js';
 import { cerrarBaseDatos } from './db/cliente.js';
 import { aplicarMigraciones } from './db/migrar.js';
 import { conectarWhatsApp, desconectarWhatsApp } from './whatsapp/baileys-client.js';
+import { iniciarSincronizacionDiaria } from './servicios/sincronizar-creditos-torres.js';
 
 /** Arranque del servidor con apagado ordenado. */
 async function iniciar(): Promise<void> {
   const app = await construirApp();
+  let detenerSincronizacion = () => {};
 
   // Las migraciones se aplican al arrancar. Sin esto, una base recien creada
   // (o borrada) deja el servidor respondiendo 500 en todo, y desde la pantalla
@@ -37,6 +39,7 @@ async function iniciar(): Promise<void> {
   for (const senal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(senal, async () => {
       app.log.info(`Senal ${senal} recibida, cerrando`);
+      detenerSincronizacion();
       await Promise.allSettled([desconectarWhatsApp('ventas', false), desconectarWhatsApp('cobranza', false)]);
       await app.close();
       cerrarBaseDatos();
@@ -46,6 +49,7 @@ async function iniciar(): Promise<void> {
 
   try {
     await app.listen({ port: config.puerto, host: config.host });
+    detenerSincronizacion = iniciarSincronizacionDiaria(app.log);
 
     // Notificar a PM2 que el servidor está listo (para zero-downtime deployments)
     if (process.send) {
