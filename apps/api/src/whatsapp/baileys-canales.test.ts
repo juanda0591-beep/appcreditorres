@@ -2,13 +2,14 @@ import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 const mocks = vi.hoisted(() => ({ sockets: [] as any[], auth: vi.fn(), ventas: vi.fn(), cobranza: vi.fn(), rm: vi.fn() }));
 vi.mock('@whiskeysockets/baileys', () => ({
+  DEFAULT_CONNECTION_CONFIG: { version: [2, 3000, 1], logger: { child: () => ({ level: 'warn', warn: vi.fn() }) } },
   default: vi.fn(() => {
     const socket = { ev: new EventEmitter(), user: { id: `${mocks.sockets.length ? '573002222222' : '573001111111'}:1@s.whatsapp.net` },
       sendMessage: vi.fn().mockResolvedValue({}), logout: vi.fn(async () => { socket.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 500 } } } }); }), end: vi.fn() };
     mocks.sockets.push(socket); return socket;
   }),
   useMultiFileAuthState: mocks.auth,
-  DisconnectReason: { loggedOut: 401, connectionReplaced: 440, badSession: 500, multideviceMismatch: 411 },
+  DisconnectReason: { loggedOut: 401, connectionReplaced: 440, badSession: 500, multideviceMismatch: 411, restartRequired: 515 },
   isPnUser: (jid?: string) => jid?.endsWith('@s.whatsapp.net'),
   jidDecode: (jid?: string) => jid ? { user: jid.split('@')[0]?.split(':')[0] } : undefined,
 }));
@@ -127,4 +128,47 @@ it('detiene los reintentos tras tres fallos de conexion consecutivos', async () 
   }
   expect(mocks.sockets).toHaveLength(3);
   expect(transporte.obtenerEstadoConexion('cobranza')).toMatchObject({ conectando: false, error: expect.stringContaining('varios intentos') });
+});
+
+it('no borra credenciales ni cierra ventas cuando WhatsApp rechaza la version antes del QR', async () => {
+  await conectar();
+  mocks.sockets[1].ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 405 } } } });
+  await tick();
+  expect(transporte.obtenerEstadoConexion('cobranza')).toMatchObject({
+    conectando: false, conectado: false, codigoDesconexion: 405, error: expect.stringContaining('version'),
+  });
+  expect(transporte.obtenerEstadoConexion('ventas').conectado).toBe(true);
+  expect(mocks.rm).not.toHaveBeenCalled();
+  expect(mocks.sockets[1].logout).not.toHaveBeenCalled();
+});
+
+it('espera a guardar credenciales antes del reinicio obligatorio tras vincular', async () => {
+  vi.useFakeTimers();
+  let terminarGuardado!: () => void;
+  const guardado = new Promise<void>(resolve => { terminarGuardado = resolve; });
+  mocks.auth.mockResolvedValue({ state: { creds: { registered: true } }, saveCreds: vi.fn(() => guardado) });
+  await transporte.conectarWhatsApp('cobranza');
+  const socket = mocks.sockets[0];
+  socket.ev.emit('creds.update', {});
+  socket.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 515 } } } });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(mocks.auth).toHaveBeenCalledTimes(1);
+  expect(transporte.obtenerEstadoConexion('cobranza').conectando).toBe(true);
+  terminarGuardado();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(mocks.auth).toHaveBeenCalledTimes(2);
+  expect(mocks.sockets).toHaveLength(2);
+  mocks.sockets[1].ev.emit('connection.update', { connection: 'open' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(transporte.obtenerEstadoConexion('cobranza')).toMatchObject({ conectado: true, conectando: false, error: null });
+  expect(mocks.rm).not.toHaveBeenCalled();
+  expect(socket.logout).not.toHaveBeenCalled();
+});
+
+it('detiene una sesion reemplazada y muestra el codigo sin borrar archivos', async () => {
+  await conectar();
+  mocks.sockets[1].ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 440 } } } });
+  await tick();
+  expect(transporte.obtenerEstadoConexion('cobranza')).toMatchObject({ codigoDesconexion: 440, conectando: false, error: expect.stringContaining('Otra instancia') });
+  expect(mocks.rm).not.toHaveBeenCalled();
 });

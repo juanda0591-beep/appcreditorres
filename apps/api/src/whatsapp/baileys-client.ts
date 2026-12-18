@@ -1,4 +1,4 @@
-import makeWASocket, { DisconnectReason, useMultiFileAuthState, isPnUser, jidDecode } from '@whiskeysockets/baileys';
+import makeWASocket, { DEFAULT_CONNECTION_CONFIG, DisconnectReason, useMultiFileAuthState, isPnUser, jidDecode } from '@whiskeysockets/baileys';
 import type { WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import { resolve } from 'node:path';
@@ -12,8 +12,8 @@ type Socket = ReturnType<typeof makeWASocket>;
 type Sesion = { socket: Socket | null; qr: string | null; conectado: boolean; generacion: number;
   iniciando: Promise<Socket | null> | null; detener: boolean; timer?: ReturnType<typeof setTimeout>; error: string | null;
   colas: Map<string, Promise<void>>; vistos: Set<string>; guardando: Promise<void>;
-  esperaQR?: ReturnType<typeof setTimeout>; fallos: number };
-const nuevaSesion = (): Sesion => ({ socket: null, qr: null, conectado: false, generacion: 0, iniciando: null, detener: false, error: null, colas: new Map(), vistos: new Set(), guardando: Promise.resolve(), fallos: 0 });
+  esperaQR?: ReturnType<typeof setTimeout>; fallos: number; codigoDesconexion: number | null };
+const nuevaSesion = (): Sesion => ({ socket: null, qr: null, conectado: false, generacion: 0, iniciando: null, detener: false, error: null, colas: new Map(), vistos: new Set(), guardando: Promise.resolve(), fallos: 0, codigoDesconexion: null });
 const sesiones = { ventas: nuevaSesion(), cobranza: nuevaSesion() };
 export const rutaSesionWhatsApp = (canal: CanalWhatsApp) => resolve('datos', canal === 'ventas' ? 'auth_info_baileys' : 'auth_info_baileys_cobranza');
 
@@ -22,9 +22,11 @@ export function conectarWhatsApp(canal: CanalWhatsApp = 'ventas', reintento = fa
   if (sesion.iniciando) return sesion.iniciando;
   if (sesion.socket) return Promise.resolve(sesion.socket);
   clearTimeout(sesion.timer);
+  sesion.timer = undefined;
   if (!reintento) sesion.fallos = 0;
   sesion.detener = false;
   sesion.error = null;
+  sesion.codigoDesconexion = null;
   const generacion = ++sesion.generacion;
   const tarea = iniciar().catch(error => {
     if (generacion === sesion.generacion) {
@@ -38,9 +40,15 @@ export function conectarWhatsApp(canal: CanalWhatsApp = 'ventas', reintento = fa
   return tarea;
 
   async function iniciar() {
+    // El reinicio solicitado al vincular (515) debe leer las credenciales
+    // que el socket anterior termino de guardar, no una copia incompleta.
+    await sesion.guardando;
+    if (generacion !== sesion.generacion || sesion.detener) return null;
     const { state, saveCreds } = await useMultiFileAuthState(rutaSesionWhatsApp(canal));
     if (generacion !== sesion.generacion || sesion.detener) return null;
-    const socket = makeWASocket({ auth: state, printQRInTerminal: false });
+    const logger = DEFAULT_CONNECTION_CONFIG.logger.child({ canal });
+    logger.level = 'warn';
+    const socket = makeWASocket({ auth: state, logger });
     sesion.socket = socket;
     const vigente = () => !sesion.detener && sesion.socket === socket && generacion === sesion.generacion;
     // Una conexion que nunca entrega QR ni abre no debe bloquear la interfaz.
@@ -72,7 +80,7 @@ export function conectarWhatsApp(canal: CanalWhatsApp = 'ventas', reintento = fa
           return;
         }
         clearTimeout(sesion.esperaQR);
-        sesion.conectado = true; sesion.qr = null; sesion.error = null; sesion.fallos = 0;
+        sesion.conectado = true; sesion.qr = null; sesion.error = null; sesion.fallos = 0; sesion.codigoDesconexion = null;
       }
       if (update.connection === 'close') {
         clearTimeout(sesion.esperaQR);
@@ -85,14 +93,38 @@ export function conectarWhatsApp(canal: CanalWhatsApp = 'ventas', reintento = fa
           return;
         }
         const codigo = (update.lastDisconnect?.error as { output?: { statusCode?: number } })?.output?.statusCode;
+        sesion.codigoDesconexion = codigo ?? null;
+        // No registrar el handshake, QR ni claves. Estos datos bastan para
+        // distinguir rechazo de version, sesion revocada y fallo de red.
+        logger.warn({ codigo: codigo ?? null, intento: sesion.fallos + 1,
+          registrada: Boolean(state.creds?.registered), version: DEFAULT_CONNECTION_CONFIG.version }, 'Conexion de WhatsApp cerrada');
+        if (codigo === DisconnectReason.restartRequired) {
+          sesion.error = 'WhatsApp solicito reiniciar la conexion. Recuperando la sesion...';
+          sesion.timer = setTimeout(() => { void conectarWhatsApp(canal, true).catch(() => { sesion.error = 'No se pudo reconectar'; }); }, 1000);
+          sesion.timer.unref();
+          return;
+        }
+        if (codigo === 405) {
+          sesion.detener = true;
+          sesion.error = 'WhatsApp rechazo la version del cliente (405). Actualiza la aplicacion del servidor y vuelve a intentar.';
+          return;
+        }
+        if (codigo === 403 || codigo === 429) {
+          sesion.detener = true;
+          sesion.error = `WhatsApp rechazo temporalmente la vinculacion (${codigo}). Espera antes de volver a intentar.`;
+          return;
+        }
         if ([DisconnectReason.loggedOut, DisconnectReason.connectionReplaced, DisconnectReason.badSession, DisconnectReason.multideviceMismatch].includes(codigo as number)) {
-          sesion.detener = true; sesion.error = 'La sesion fue cerrada. Vincula nuevamente este numero';
+          sesion.detener = true;
+          sesion.error = codigo === DisconnectReason.connectionReplaced
+            ? 'Otra instancia esta usando esta sesion (440). Revisa que WhatsApp de cobranza solo se ejecute en un proceso.'
+            : `La sesion de WhatsApp ya no es valida (${codigo}). Se conservaron los archivos; sera necesario volver a vincular el numero.`;
           return;
         }
         if (!sesion.detener) {
           sesion.fallos++;
           if (sesion.fallos >= 3) {
-            sesion.detener = true; sesion.error = 'No se pudo conectar con WhatsApp tras varios intentos. Vuelve a intentar.';
+            sesion.detener = true; sesion.error = `No se pudo conectar con WhatsApp tras varios intentos${codigo ? ` (codigo ${codigo})` : ''}. Se conservaron las credenciales. Vuelve a intentar.`;
             return;
           }
           sesion.error = 'La conexion con WhatsApp fallo. Reintentando...';
@@ -177,6 +209,7 @@ export async function desconectarWhatsApp(canal: CanalWhatsApp = 'ventas', cerra
   const sesion = sesiones[canal];
   sesion.detener = true; ++sesion.generacion;
   clearTimeout(sesion.timer);
+  sesion.timer = undefined;
   clearTimeout(sesion.esperaQR);
   const socket = sesion.socket;
   sesion.socket = null; sesion.qr = null; sesion.conectado = false;
@@ -205,5 +238,6 @@ export const obtenerQRCode = (canal: CanalWhatsApp = 'ventas') => sesiones[canal
 export function obtenerEstadoConexion(canal: CanalWhatsApp = 'ventas') {
   const sesion = sesiones[canal];
   return { conectado: sesion.conectado, qrCode: sesion.qr, numero: sesion.conectado ? jidDecode(sesion.socket?.user?.id)?.user ?? null : null,
-    conectando: Boolean(sesion.iniciando || (sesion.socket && !sesion.conectado)), error: sesion.error };
+    conectando: Boolean(sesion.iniciando || sesion.timer && !sesion.detener || (sesion.socket && !sesion.conectado)), error: sesion.error,
+    codigoDesconexion: sesion.codigoDesconexion };
 }
